@@ -129,6 +129,27 @@ class IssueTests(testtools.TestCase):
         except UnicodeDecodeError:
             self.fail("Bytes not properly decoded in issue.get_code()")
 
+    def test_get_code_uses_in_memory_source_snapshot(self):
+        # When fdata is a BytesIO (repair pass) the snippet must come from
+        # that buffer, not from linecache, even if fname points on disk.
+        import io
+
+        new_issue = issue.Issue(
+            bandit.MEDIUM,
+            cwe=issue.Cwe.MULTIPLE_BINDS,
+            lineno=2,
+        )
+        new_issue.fname = "snapshot.py"
+        new_issue.linerange = [2]
+        new_issue.fdata = io.BytesIO(b"line one\nline two\nline three\n")
+
+        code = new_issue.get_code(max_lines=3)
+        self.assertIn("line two", code)
+        self.assertNotIn("linecache", code)
+        # reading the snippet leaves the buffer usable again afterwards
+        new_issue.fdata.seek(0)
+        self.assertEqual(b"line one\n", new_issue.fdata.readline())
+
 
 def _get_issue_instance(
     severity=bandit.MEDIUM,

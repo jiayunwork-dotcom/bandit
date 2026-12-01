@@ -2,6 +2,7 @@
 # Copyright 2015 Hewlett-Packard Development Company, L.P.
 #
 # SPDX-License-Identifier: Apache-2.0
+import io
 import linecache
 
 from bandit.core import constants
@@ -178,14 +179,20 @@ class Issue:
         lmin = max(1, self.lineno - max_lines // 2)
         lmax = lmin + len(self.linerange) + max_lines - 1
 
-        if self.fname == "<stdin>":
+        # When the source has been captured in memory (standard input or an
+        # incomplete-scan repair pass) it always reflects the bytes that
+        # were originally read, even if the file on disk has since changed.
+        in_memory = self.fname == "<stdin>" or isinstance(
+            self.fdata, io.BytesIO
+        )
+        if in_memory:
             self.fdata.seek(0)
             for line_num in range(1, lmin):
                 self.fdata.readline()
 
         tmplt = "%i\t%s" if tabbed else "%i %s"
         for line in range(lmin, lmax):
-            if self.fname == "<stdin>":
+            if in_memory:
                 text = self.fdata.readline()
             else:
                 text = linecache.getline(self.fname, line)

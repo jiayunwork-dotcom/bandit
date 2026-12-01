@@ -2,6 +2,7 @@
 # Copyright 2014 Hewlett-Packard Development Company, L.P.
 #
 # SPDX-License-Identifier: Apache-2.0
+import ast
 import collections
 import fnmatch
 import io
@@ -41,6 +42,7 @@ class BanditManager:
         quiet=False,
         profile=None,
         ignore_nosec=False,
+        repair_incomplete=False,
     ):
         """Get logger, config, AST handler, and result store ready
 
@@ -52,6 +54,8 @@ class BanditManager:
         :param quiet: Whether to only show output in the case of an error
         :param profile_name: Optional name of profile to use (from cmd line)
         :param ignore_nosec: Whether to ignore #nosec or not
+        :param repair_incomplete: Whether to re-run rules that raised an
+                                  exception during the initial scan
         :return:
         """
         self.debug = debug
@@ -60,6 +64,7 @@ class BanditManager:
         if not profile:
             profile = {}
         self.ignore_nosec = ignore_nosec
+        self.repair_incomplete = repair_incomplete
         self.b_conf = config
         self.files_list = []
         self.excluded_files = []
@@ -71,6 +76,12 @@ class BanditManager:
         self.metrics = metrics.Metrics()
         self.b_ts = b_test_set.BanditTestSet(config, profile)
         self.scores = []
+        # Outstanding scan gaps as (filename, test_id, stage) tuples.
+        # test_id is None for read and parse stage gaps.
+        self.incomplete = []
+        # Maps a test function name to its reported test id, including the
+        # B001 aggregate id used by the builtin blacklist test.
+        self._test_ids_by_name = self._index_test_ids()
 
     def get_skipped(self):
         ret = []
@@ -101,6 +112,41 @@ class BanditManager:
         except Exception as e:
             LOG.warning("Failed to load baseline data: %s", e)
         self.baseline = items
+
+    def populate_baseline_incomplete(self, data):
+        """Return the incomplete gaps recorded in a baseline JSON report.
+
+        A missing ``incomplete`` field or an empty list is accepted. A
+        non-empty list means the baseline scan itself did not finish and
+        must not be used as a baseline.
+
+        :param data: Raw contents of the baseline report
+        :return: List of incomplete entries, or None when the field is
+                 absent or the report cannot be parsed
+        """
+        try:
+            jdata = json.loads(data)
+        except Exception:
+            return None
+        return jdata.get("incomplete")
+
+    def _index_test_ids(self):
+        test_ids = {}
+        for plugin in self.b_ts.plugins:
+            test_ids[plugin.plugin.__name__] = getattr(
+                plugin.plugin, "_test_id", None
+            )
+        return test_ids
+
+    def _record_incomplete(self, fname, test_id, stage):
+        """Record a single scan gap, de-duplicated per file/rule/stage."""
+        entry = (fname, test_id, stage)
+        if entry not in self.incomplete:
+            self.incomplete.append(entry)
+
+    def has_incomplete(self):
+        """Whether any scan gaps remain after the initial and repair pass."""
+        return bool(self.incomplete)
 
     def filter_results(self, sev_filter, conf_filter):
         """Returns a list of results filtered by the baseline
@@ -263,6 +309,10 @@ class BanditManager:
 
         :return: -
         """
+        if self.repair_incomplete:
+            self._run_tests_with_repair()
+            return
+
         # if we have problems with a file, we'll remove it from the files_list
         # and add it to the skipped list instead
         new_files_list = list(self.files_list)
@@ -297,6 +347,199 @@ class BanditManager:
 
         # do final aggregation of metrics
         self.metrics.aggregate()
+
+    def _run_tests_with_repair(self):
+        """Scan every file once, then repair rules that failed per file.
+
+        Each file is read at most twice worth of rule work: the initial
+        pass and a single repair pass limited to the rules that raised an
+        exception. Source bytes read during the initial pass are retained
+        and reused, so a file changed on disk cannot influence the repair
+        pass or the code snippets attached to issues.
+        """
+        new_files_list = list(self.files_list)
+        if (
+            len(self.files_list) > PROGRESS_THRESHOLD
+            and LOG.getEffectiveLevel() <= logging.INFO
+        ):
+            files = progress.track(self.files_list)
+        else:
+            files = self.files_list
+
+        for fname in files:
+            LOG.debug("working on file : %s", fname)
+            try:
+                with open(fname, "rb") as fdata:
+                    # keep the originally read bytes for repair and for the
+                    # code snippets reported with issues
+                    source = io.BytesIO(fdata.read())
+            except OSError as e:
+                self.skipped.append((fname, e.strerror))
+                self._record_incomplete(fname, None, "read")
+                new_files_list.remove(fname)
+                continue
+
+            source.seek(0)
+            (
+                retained,
+                failed_names,
+                nosec_lines,
+                removed,
+            ) = self._parse_file_repair(fname, source, new_files_list)
+            if removed:
+                continue
+
+            if failed_names:
+                source.seek(0)
+                retained, failed_names = self._repair_file(
+                    fname,
+                    source,
+                    nosec_lines,
+                    failed_names,
+                    retained,
+                )
+
+            self.results.extend(retained)
+            for failed_name in failed_names:
+                self._record_incomplete(
+                    fname, self._test_ids_by_name.get(failed_name), "plugin"
+                )
+            self.metrics.count_issue_objects(retained)
+
+        self.files_list = new_files_list
+        self.metrics.aggregate()
+
+    def _parse_file_repair(self, fname, source, new_files_list):
+        """Run the initial scan of one file in repair mode.
+
+        :return: a tuple of (retained issues, failed test function names,
+                 parsed nosec lines, removed_flag). The file is added to the
+                 skipped list and removed from new_files_list on a parse
+                 failure.
+        """
+        retained = []
+        failed_names = set()
+        nosec_lines = {}
+        data = source.read()
+        lines = data.splitlines()
+        self.metrics.begin(fname)
+        self.metrics.count_locs(lines)
+        try:
+            source.seek(0)
+            tokens = tokenize.tokenize(source.readline)
+            if not self.ignore_nosec:
+                for toktype, tokval, (lineno, _), _, _ in tokens:
+                    if toktype == tokenize.COMMENT:
+                        nosec_lines[lineno] = _parse_nosec_comment(tokval)
+        except tokenize.TokenError:
+            pass
+
+        try:
+            ast.parse(data)
+        except SyntaxError:
+            self.skipped.append(
+                (fname, "syntax error while parsing AST from file")
+            )
+            self._record_incomplete(fname, None, "parse")
+            new_files_list.remove(fname)
+            return retained, failed_names, nosec_lines, True
+
+        visitor = b_node_visitor.BanditNodeVisitor(
+            fname,
+            source,
+            self.b_ma,
+            self.b_ts,
+            self.debug,
+            nosec_lines,
+            self.metrics,
+            failed_tests=failed_names,
+            # the initial pass owns the file's nosec/skipped metrics;
+            # only the subsequent repair pass must stay quiet
+            record_metrics=True,
+            catch_errors=True,
+        )
+        try:
+            score = visitor.process(data)
+        except KeyboardInterrupt:
+            sys.exit(2)
+        except Exception as e:
+            LOG.error(
+                "Exception occurred when executing tests against %s.", fname
+            )
+            if not LOG.isEnabledFor(logging.DEBUG):
+                LOG.error(
+                    'Run "bandit --debug %s" to see the full traceback.', fname
+                )
+            self.skipped.append((fname, "exception while scanning file"))
+            # a failure outside the individual plugin checks leaves the
+            # whole file's rule set untrusted
+            self._record_incomplete(fname, None, "plugin")
+            new_files_list.remove(fname)
+            LOG.debug("  Exception string: %s", e)
+            LOG.debug("  Exception traceback: %s", traceback.format_exc())
+            return retained, failed_names, nosec_lines, True
+
+        self.scores.append(score)
+        retained = [
+            result
+            for result in visitor.tester.results
+            if result.test not in failed_names
+        ]
+        return retained, failed_names, nosec_lines, False
+
+    def _repair_file(
+        self, fname, source, nosec_lines, failed_names, retained
+    ):
+        """Re-run only the rules that failed during the initial scan.
+
+        At most one repair pass is performed per file. Issues from a rule
+        are only accepted when every call to that rule completes without
+        raising.
+
+        :return: (retained issues, still-failing test function names)
+        """
+        # Reuse the original test set's plugin objects rather than
+        # rebuilding one from an id-based profile: the repair must run
+        # exactly the rule instances that failed, including any custom
+        # or directly configured tests.
+        repair_set = self.b_ts.restricted(failed_names)
+        repair_failed = set()
+        visitor = b_node_visitor.BanditNodeVisitor(
+            fname,
+            source,
+            self.b_ma,
+            repair_set,
+            self.debug,
+            nosec_lines,
+            self.metrics,
+            failed_tests=repair_failed,
+            record_metrics=False,
+            catch_errors=True,
+        )
+        try:
+            visitor.process(source.read())
+        except KeyboardInterrupt:
+            sys.exit(2)
+        except Exception as e:
+            LOG.error(
+                "Exception occurred when repairing tests against %s.", fname
+            )
+            LOG.debug("  Exception string: %s", e)
+            LOG.debug("  Exception traceback: %s", traceback.format_exc())
+            # nothing from the repair pass can be trusted
+            return retained, failed_names
+
+        repaired = [
+            result
+            for result in visitor.tester.results
+            if result.test not in repair_failed
+        ]
+        still_failing = failed_names & repair_failed
+        succeeded_names = failed_names - repair_failed
+        retained.extend(
+            result for result in repaired if result.test in succeeded_names
+        )
+        return retained, still_failing
 
     def _parse_file(self, fname, fdata, new_files_list):
         try:

@@ -371,6 +371,16 @@ def main():
         default=False,
         help="exit with 0, " "even with results found",
     )
+    parser.add_argument(
+        "--repair-incomplete",
+        action="store_true",
+        dest="repair_incomplete",
+        default=False,
+        help="re-run individual rules that raised an exception while "
+        "scanning, recording any remaining scan gaps in the JSON "
+        "report's 'incomplete' field (requires JSON output and file "
+        "targets)",
+    )
     python_ver = sys.version.replace("\n", "")
     parser.add_argument(
         "--version",
@@ -430,6 +440,22 @@ def main():
     # Check if `--msg-template` is not present without custom formatter
     if args.output_format != "custom" and args.msg_template is not None:
         parser.error("--msg-template can only be used with --format=custom")
+
+    # --repair-incomplete only makes sense for regular files reported as
+    # JSON; standard input cannot be re-read and other formats have no
+    # place to record the remaining gaps.
+    if args.repair_incomplete:
+        if args.output_format != "json":
+            LOG.error(
+                "--repair-incomplete can only be used with --format json"
+            )
+            sys.exit(2)
+        if "-" in args.targets:
+            LOG.error(
+                "--repair-incomplete cannot be used with standard input "
+                "targets"
+            )
+            sys.exit(2)
 
     # Check if confidence or severity level have been specified with strings
     if args.severity_string is not None:
@@ -635,6 +661,7 @@ def main():
         verbose=args.verbose,
         quiet=args.quiet,
         ignore_nosec=args.ignore_nosec,
+        repair_incomplete=args.repair_incomplete,
     )
 
     if args.baseline is not None:
@@ -642,8 +669,20 @@ def main():
             with open(args.baseline) as bl:
                 data = bl.read()
                 b_mgr.populate_baseline(data)
+                incomplete = b_mgr.populate_baseline_incomplete(data)
         except OSError:
             LOG.warning("Could not open baseline report: %s", args.baseline)
+            sys.exit(2)
+
+        # A baseline produced by a scan that left gaps cannot be trusted:
+        # missing findings could simply be rules that never finished. A
+        # missing field or an empty list remains backwards compatible.
+        if incomplete:
+            LOG.error(
+                "Baseline report %s contains incomplete scan results; "
+                "re-run the baseline scan to completion before using it",
+                args.baseline,
+            )
             sys.exit(2)
 
         if args.output_format not in baseline_formatters:
@@ -688,7 +727,11 @@ def main():
         args.msg_template,
     )
 
-    if (
+    if b_mgr.has_incomplete():
+        # gaps remain even after the repair pass; --exit-zero cannot
+        # suppress this failure
+        sys.exit(2)
+    elif (
         b_mgr.results_count(sev_filter=sev_level, conf_filter=conf_level) > 0
         and not args.exit_zero
     ):

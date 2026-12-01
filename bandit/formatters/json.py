@@ -14,6 +14,7 @@ This formatter outputs the issues in JSON.
     {
       "errors": [],
       "generated_at": "2015-12-16T22:27:34Z",
+      "incomplete": [],
       "metrics": {
         "_totals": {
           "CONFIDENCE.HIGH": 1,
@@ -72,6 +73,12 @@ This formatter outputs the issues in JSON.
 .. versionchanged:: 1.7.3
     New field `CWE` added to output
 
+.. versionchanged:: 1.9.5
+    New top-level field `incomplete` added. Each entry describes a scan
+    gap with `filename`, `test_id` (null for read/parse gaps) and
+    `stage` (`read`, `parse` or `plugin`). Populated by scans run with
+    ``--repair-incomplete``; an empty list means no gaps remain.
+
 """
 # Necessary so we can import the standard library json module while continuing
 # to name this file json.py. (Python 2 only)
@@ -101,6 +108,17 @@ def report(manager, fileobj, sev_level, conf_level, lines=-1):
     machine_output = {"results": [], "errors": []}
     for fname, reason in manager.get_skipped():
         machine_output["errors"].append({"filename": fname, "reason": reason})
+
+    machine_output["incomplete"] = [
+        {
+            "filename": fname,
+            "test_id": test_id,
+            "stage": stage,
+        }
+        for fname, test_id, stage in getattr(
+            manager, "incomplete", []
+        )
+    ]
 
     results = manager.get_issue_list(
         sev_level=sev_level, conf_level=conf_level

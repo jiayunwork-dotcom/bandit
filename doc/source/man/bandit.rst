@@ -10,7 +10,7 @@ bandit [-h] [-r] [-a {file,vuln}] [-n CONTEXT_LINES] [-c CONFIG_FILE]
             [-f {csv,custom,html,json,screen,txt,xml,yaml}]
             [--msg-template MSG_TEMPLATE] [-o [OUTPUT_FILE]] [-v] [-d] [-q]
             [--ignore-nosec] [-x EXCLUDED_PATHS] [-b BASELINE]
-            [--ini INI_PATH] [--exit-zero] [--version]
+            [--ini INI_PATH] [--exit-zero] [--repair-incomplete] [--version]
             [targets [targets ...]]
 
 DESCRIPTION
@@ -76,6 +76,14 @@ OPTIONS
                         JSON-formatted files are accepted)
   --ini INI_PATH        path to a .bandit file that supplies command line arguments
   --exit-zero           exit with 0, even with results found
+  --repair-incomplete   re-run individual rules that raised an exception
+                        while scanning. Each file is repaired at most once,
+                        using the source read during the initial scan, and
+                        any remaining gaps are recorded in the JSON report's
+                        top-level "incomplete" array. Requires --format json
+                        and file targets (standard input is not supported);
+                        the run exits 2 while gaps remain, even with
+                        --exit-zero
   --version             show program's version number and exit
 
 CUSTOM FORMATTING
@@ -132,6 +140,11 @@ Bandit also supports passing lines of code to scan using standard input. To
 run Bandit with standard input::
 
     cat examples/imports.py | bandit -
+
+To re-run rules that crashed mid-scan and write a JSON report that records any
+remaining gaps::
+
+    bandit --repair-incomplete -f json your_project/ -r
 
 SEE ALSO
 ========

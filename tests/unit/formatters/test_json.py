@@ -113,3 +113,48 @@ class JsonFormatterTests(testtools.TestCase):
             self.assertIn("candidates", data["results"][0])
             self.assertIn("more_info", data["results"][0])
             self.assertIsNotNone(data["results"][0]["more_info"])
+
+    @mock.patch("bandit.core.manager.BanditManager.get_issue_list")
+    def test_report_includes_incomplete(self, get_issue_list):
+        get_issue_list.return_value = []
+        self.manager.incomplete = [
+            ("binding.py", "B101", "plugin"),
+            ("unreadable.py", None, "read"),
+            ("broken.py", None, "parse"),
+        ]
+
+        with open(self.tmp_fname, "w") as tmp_file:
+            b_json.report(self.manager, tmp_file, bandit.LOW, bandit.LOW)
+
+        with open(self.tmp_fname) as f:
+            data = json.loads(f.read())
+        self.assertEqual(
+            [
+                {
+                    "filename": "binding.py",
+                    "test_id": "B101",
+                    "stage": "plugin",
+                },
+                {
+                    "filename": "unreadable.py",
+                    "test_id": None,
+                    "stage": "read",
+                },
+                {
+                    "filename": "broken.py",
+                    "test_id": None,
+                    "stage": "parse",
+                },
+            ],
+            data["incomplete"],
+        )
+
+    @mock.patch("bandit.core.manager.BanditManager.get_issue_list")
+    def test_report_empty_incomplete(self, get_issue_list):
+        get_issue_list.return_value = []
+        with open(self.tmp_fname, "w") as tmp_file:
+            b_json.report(self.manager, tmp_file, bandit.LOW, bandit.LOW)
+
+        with open(self.tmp_fname) as f:
+            data = json.loads(f.read())
+        self.assertEqual([], data["incomplete"])

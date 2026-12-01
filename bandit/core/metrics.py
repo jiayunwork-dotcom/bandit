@@ -77,6 +77,25 @@ class Metrics:
     def count_issues(self, scores):
         self.current.update(self._get_issue_counts(scores))
 
+    def count_issue_objects(self, issues):
+        """Count retained issues by severity and confidence ranking.
+
+        Used after an incomplete-scan repair pass so that the reported
+        metrics reflect the issues that are actually kept (initial issues
+        from rules that completed, plus issues from a successful repair).
+
+        :param issues: list of bandit.core.issue.Issue objects kept for
+                       the currently active metric block
+        """
+        issue_counts = {}
+        for criteria, _ in constants.CRITERIA:
+            for rank in constants.RANKING:
+                issue_counts[f"{criteria}.{rank}"] = 0
+        for result in issues:
+            issue_counts[f"SEVERITY.{result.severity}"] += 1
+            issue_counts[f"CONFIDENCE.{result.confidence}"] += 1
+        self.current.update(issue_counts)
+
     def aggregate(self):
         """Do final aggregation of metrics."""
         c = collections.Counter()

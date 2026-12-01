@@ -15,13 +15,31 @@ LOG = logging.getLogger(__name__)
 
 
 class BanditTester:
-    def __init__(self, testset, debug, nosec_lines, metrics):
+    def __init__(
+        self,
+        testset,
+        debug,
+        nosec_lines,
+        metrics,
+        failed_tests=None,
+        record_metrics=True,
+        catch_errors=False,
+    ):
         self.results = []
         self.testset = testset
         self.last_result = None
         self.debug = debug
         self.nosec_lines = nosec_lines
         self.metrics = metrics
+        # When a set is provided, the name of every test function that
+        # raises an exception is recorded in it. Used by the incomplete
+        # scan repair logic to know which rules must be re-run.
+        self.failed_tests = failed_tests
+        # The repair pass must not contribute to nosec/skipped metrics.
+        self.record_metrics = record_metrics
+        # In repair mode plugin exceptions are always swallowed so that a
+        # single failure can be recorded and retried, even with --debug.
+        self.catch_errors = catch_errors
 
     def run_tests(self, raw_context, checktype):
         """Runs all tests for a certain type of check, for example
@@ -84,13 +102,15 @@ class BanditTester:
                         # log and increment the skip by test count.
                         if not nosec_tests_to_skip:
                             LOG.debug("skipped, nosec without test number")
-                            self.metrics.note_nosec()
+                            if self.record_metrics:
+                                self.metrics.note_nosec()
                             continue
                         if result.test_id in nosec_tests_to_skip:
                             LOG.debug(
                                 f"skipped, nosec for test {result.test_id}"
                             )
-                            self.metrics.note_skipped_test()
+                            if self.record_metrics:
+                                self.metrics.note_skipped_test()
                             continue
 
                     self.results.append(result)
@@ -119,7 +139,9 @@ class BanditTester:
 
             except Exception as e:
                 self.report_error(name, context, e)
-                if self.debug:
+                if self.failed_tests is not None:
+                    self.failed_tests.add(name)
+                if self.debug and not self.catch_errors:
                     raise
         LOG.debug("Returning scores: %s", scores)
         return scores

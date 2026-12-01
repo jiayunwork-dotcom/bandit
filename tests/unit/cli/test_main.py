@@ -326,3 +326,130 @@ class BanditCLIMainTests(testtools.TestCase):
             mock_mgr_results_ct.return_value = 1
 
             self.assertRaisesRegex(SystemExit, "0", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--repair-incomplete",
+            "-f",
+            "txt",
+            "test",
+        ],
+    )
+    def test_main_repair_requires_json_format(self):
+        # --repair-incomplete with a non-JSON output format exits 2
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--repair-incomplete",
+            "-f",
+            "json",
+            "-",
+        ],
+    )
+    def test_main_repair_rejects_stdin(self):
+        # --repair-incomplete cannot be combined with standard input
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "-b",
+            "base.json",
+            "-f",
+            "json",
+            "test",
+        ],
+    )
+    def test_main_baseline_with_incomplete_exits_2(self):
+        # A baseline report carrying non-empty incomplete gaps is rejected
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        with open("base.json", "w") as fd:
+            fd.write(
+                '{"results": [], "incomplete": ['
+                '{"filename": "a.py", "test_id": "B1",'
+                ' "stage": "plugin"}]}'
+            )
+        self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "-b",
+            "base.json",
+            "-f",
+            "json",
+            "test",
+        ],
+    )
+    def test_main_baseline_with_empty_incomplete_accepted(self):
+        # An empty incomplete list (or missing field) stays accepted
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        with open("base.json", "w") as fd:
+            fd.write('{"results": [], "incomplete": []}')
+        with mock.patch(
+            "bandit.cli.main.sys.stdout",
+            mock.mock_open()(),
+        ):
+            with mock.patch(
+                "bandit.core.manager.BanditManager.results_count"
+            ) as mock_mgr_results_ct:
+                mock_mgr_results_ct.return_value = 0
+                self.assertRaisesRegex(SystemExit, "0", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--repair-incomplete",
+            "--exit-zero",
+            "-f",
+            "json",
+            "test",
+        ],
+    )
+    def test_main_repair_incomplete_overrides_exit_zero(self):
+        # Remaining gaps force exit 2 even with --exit-zero
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        with mock.patch(
+            "bandit.cli.main.sys.stdout",
+            mock.mock_open()(),
+        ):
+            with mock.patch(
+                "bandit.core.manager.BanditManager.has_incomplete",
+                return_value=True,
+            ):
+                self.assertRaisesRegex(SystemExit, "2", bandit.main)

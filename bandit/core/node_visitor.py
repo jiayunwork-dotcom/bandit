@@ -15,7 +15,17 @@ LOG = logging.getLogger(__name__)
 
 class BanditNodeVisitor:
     def __init__(
-        self, fname, fdata, metaast, testset, debug, nosec_lines, metrics
+        self,
+        fname,
+        fdata,
+        metaast,
+        testset,
+        debug,
+        nosec_lines,
+        metrics,
+        failed_tests=None,
+        record_metrics=True,
+        catch_errors=False,
     ):
         self.debug = debug
         self.nosec_lines = nosec_lines
@@ -31,7 +41,13 @@ class BanditNodeVisitor:
         self.imports = set()
         self.import_aliases = {}
         self.tester = b_tester.BanditTester(
-            self.testset, self.debug, nosec_lines, metrics
+            self.testset,
+            debug,
+            nosec_lines,
+            metrics,
+            failed_tests=failed_tests,
+            record_metrics=record_metrics,
+            catch_errors=catch_errors,
         )
 
         # in some cases we can't determine a qualified name

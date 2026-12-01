@@ -23,6 +23,43 @@ class BanditTestSet:
         self.plugins.extend(self._load_builtins(filtering, profile))
         self._load_tests(config, self.plugins)
 
+    def restricted(self, test_names):
+        """Return a shallow copy limited to the given test function names.
+
+        The repair pass uses this to re-run only the rules that raised an
+        exception during the initial scan, reusing the original plugin
+        objects and their configuration.
+
+        :param test_names: set of test function ``__name__`` values
+        :return: a new BanditTestSet containing just those rules
+        """
+        clone = self.__class__.__new__(self.__class__)
+
+        def plugin_name(plugin):
+            return (
+                plugin.plugin.__name__
+                if hasattr(plugin, "plugin")
+                else plugin.__name__
+            )
+
+        clone.plugins = [
+            plugin
+            for plugin in self.plugins
+            if plugin_name(plugin) in test_names
+        ]
+        clone.tests = {
+            checktype: [
+                test for test in tests if test.__name__ in test_names
+            ]
+            for checktype, tests in self.tests.items()
+        }
+        clone.tests = {
+            checktype: tests
+            for checktype, tests in clone.tests.items()
+            if tests
+        }
+        return clone
+
     @staticmethod
     def _get_filter(config, profile):
         extman = extension_loader.MANAGER
