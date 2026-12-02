@@ -14,6 +14,7 @@ import bandit
 from bandit.core import config as b_config
 from bandit.core import constants
 from bandit.core import manager as b_manager
+from bandit.core import rolling_baseline as b_rolling_baseline
 from bandit.core import utils
 
 BASE_CONFIG = "bandit.yaml"
@@ -381,6 +382,15 @@ def main():
         "report's 'incomplete' field (requires JSON output and file "
         "targets)",
     )
+    parser.add_argument(
+        "--rolling-baseline",
+        action="store_true",
+        dest="rolling_baseline",
+        default=False,
+        help="write a rolling baseline inventory into the JSON report, "
+        "or update one when used together with --baseline (requires "
+        "--repair-incomplete, JSON output and file targets)",
+    )
     python_ver = sys.version.replace("\n", "")
     parser.add_argument(
         "--version",
@@ -453,6 +463,22 @@ def main():
         if "-" in args.targets:
             LOG.error(
                 "--repair-incomplete cannot be used with standard input "
+                "targets"
+            )
+            sys.exit(2)
+
+    # A rolling baseline inventory is stored in the JSON report, and it can
+    # only be trusted if the run's scan gaps were repaired and recorded.
+    if args.rolling_baseline:
+        if not args.repair_incomplete:
+            LOG.error("--rolling-baseline requires --repair-incomplete")
+            sys.exit(2)
+        if args.output_format != "json":
+            LOG.error("--rolling-baseline can only be used with --format json")
+            sys.exit(2)
+        if "-" in args.targets:
+            LOG.error(
+                "--rolling-baseline cannot be used with standard input "
                 "targets"
             )
             sys.exit(2)
@@ -662,9 +688,31 @@ def main():
         quiet=args.quiet,
         ignore_nosec=args.ignore_nosec,
         repair_incomplete=args.repair_incomplete,
+        rolling_baseline=args.rolling_baseline,
     )
 
-    if args.baseline is not None:
+    if args.rolling_baseline:
+        # Discovery must happen first: the inventory loader needs the
+        # final files list to tell which old entries can be discarded.
+        b_mgr.discover_files(args.targets, args.recursive, args.excluded_paths)
+
+        if not b_mgr.b_ts.tests:
+            LOG.error("No tests would be run, please check the profile.")
+            sys.exit(2)
+
+        if args.baseline is not None:
+            try:
+                b_mgr.load_rolling_baseline(args.baseline)
+            except OSError:
+                LOG.error("Could not open baseline report: %s", args.baseline)
+                sys.exit(2)
+            except b_rolling_baseline.InventoryError as e:
+                LOG.error(
+                    "Cannot use baseline report %s: %s", args.baseline, e
+                )
+                sys.exit(2)
+
+    elif args.baseline is not None:
         try:
             with open(args.baseline) as bl:
                 data = bl.read()
@@ -703,8 +751,11 @@ def main():
             sys.version_info.micro,
         )
 
-    # initiate file discovery step within Bandit Manager
-    b_mgr.discover_files(args.targets, args.recursive, args.excluded_paths)
+    # initiate file discovery step within Bandit Manager. Rolling baseline
+    # runs discover their files earlier so the old inventory can be
+    # validated and filtered against them.
+    if not args.rolling_baseline:
+        b_mgr.discover_files(args.targets, args.recursive, args.excluded_paths)
 
     if not b_mgr.b_ts.tests:
         LOG.error("No tests would be run, please check the profile.")
@@ -718,14 +769,17 @@ def main():
     # trigger output of results by Bandit Manager
     sev_level = constants.RANKING[args.severity - 1]
     conf_level = constants.RANKING[args.confidence - 1]
-    b_mgr.output_results(
-        args.context_lines,
-        sev_level,
-        conf_level,
-        args.output_file,
-        args.output_format,
-        args.msg_template,
-    )
+    try:
+        b_mgr.output_results(
+            args.context_lines,
+            sev_level,
+            conf_level,
+            args.output_file,
+            args.output_format,
+            args.msg_template,
+        )
+    finally:
+        b_mgr.cleanup()
 
     if b_mgr.has_incomplete():
         # gaps remain even after the repair pass; --exit-zero cannot

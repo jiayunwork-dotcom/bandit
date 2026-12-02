@@ -226,7 +226,10 @@ class Issue:
         return out
 
     def from_dict(self, data, with_code=True):
-        self.code = data["code"]
+        # Rolling baseline inventory entries deliberately omit the code
+        # snippet, so a missing "code" field is acceptable when loading
+        # them as baseline issues.
+        self.code = data.get("code", "")
         self.fname = data["filename"]
         self.severity = data["issue_severity"]
         self.cwe = cwe_from_dict(data["issue_cwe"])

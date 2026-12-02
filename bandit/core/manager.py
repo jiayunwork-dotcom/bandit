@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import tokenize
 import traceback
 
@@ -22,6 +23,7 @@ from bandit.core import issue
 from bandit.core import meta_ast as b_meta_ast
 from bandit.core import metrics
 from bandit.core import node_visitor as b_node_visitor
+from bandit.core import rolling_baseline as b_rolling_baseline
 from bandit.core import test_set as b_test_set
 
 LOG = logging.getLogger(__name__)
@@ -43,6 +45,7 @@ class BanditManager:
         profile=None,
         ignore_nosec=False,
         repair_incomplete=False,
+        rolling_baseline=False,
     ):
         """Get logger, config, AST handler, and result store ready
 
@@ -56,6 +59,8 @@ class BanditManager:
         :param ignore_nosec: Whether to ignore #nosec or not
         :param repair_incomplete: Whether to re-run rules that raised an
                                   exception during the initial scan
+        :param rolling_baseline: Whether the JSON report should carry a
+                                 rolling baseline inventory
         :return:
         """
         self.debug = debug
@@ -65,6 +70,7 @@ class BanditManager:
             profile = {}
         self.ignore_nosec = ignore_nosec
         self.repair_incomplete = repair_incomplete
+        self.rolling_baseline = rolling_baseline
         self.b_conf = config
         self.files_list = []
         self.excluded_files = []
@@ -72,6 +78,10 @@ class BanditManager:
         self.skipped = []
         self.results = []
         self.baseline = []
+        # Rolling baseline entries for files this run will not scan. They
+        # are copied verbatim into the new report, so they live in a
+        # temporary file rather than in memory.
+        self._preserved_inventory = None
         self.agg_type = agg_type
         self.metrics = metrics.Metrics()
         self.b_ts = b_test_set.BanditTestSet(config, profile)
@@ -129,6 +139,91 @@ class BanditManager:
         except Exception:
             return None
         return jdata.get("incomplete")
+
+    def get_baseline_test_ids(self):
+        """Return the sorted rule IDs in effect for this run.
+
+        The IDs come from the test set's plugins, with the ``B001``
+        generic blacklist expanded into its configured blacklist IDs.
+        """
+        test_ids = set()
+        for plugin in self.b_ts.plugins:
+            func = getattr(plugin, "plugin", plugin)
+            test_id = getattr(func, "_test_id", None)
+            blacklist_config = getattr(func, "_config", None)
+            if test_id == "B001" and isinstance(blacklist_config, dict):
+                for checks in blacklist_config.values():
+                    for check in checks:
+                        test_ids.add(check["id"])
+            elif test_id is not None:
+                test_ids.add(test_id)
+        return sorted(test_ids)
+
+    def load_rolling_baseline(self, report_path):
+        """Load a previous rolling baseline report and prepare its inventory.
+
+        The report is validated in full before anything is scanned; any
+        problem raises :class:`bandit.core.rolling_baseline.InventoryError`
+        so the caller can abort with exit status 2.
+
+        Inventory entries for files that this run will scan become the
+        baseline used to filter the new results. Entries for files that
+        this run will not scan are spooled, verbatim, to a temporary file
+        so the new report can reproduce them without keeping them in
+        memory and without reading those source files again.
+
+        Must be called after :meth:`discover_files` and before
+        :meth:`run_tests`.
+        """
+        expected_ids = self.get_baseline_test_ids()
+        with open(report_path) as report:
+            b_rolling_baseline.validate_inventory_report(
+                report, expected_ids, self.ignore_nosec
+            )
+
+        scanned = set(self.files_list)
+        spool = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=".jsonl", delete=False
+        )
+        baseline = []
+        try:
+            with open(report_path) as report:
+                for entry in b_rolling_baseline.iter_inventory_issues(report):
+                    if entry["filename"] in scanned:
+                        baseline.append(issue.issue_from_dict(entry))
+                    else:
+                        spool.write(json.dumps(entry, sort_keys=True) + "\n")
+        except Exception:
+            spool.close()
+            os.unlink(spool.name)
+            raise
+        spool.close()
+        self.baseline = baseline
+        self._preserved_inventory = spool.name
+
+    def iter_inventory_issues(self):
+        """Yield the issue dictionaries for the new report's inventory.
+
+        Findings from this run are produced first, one at a time, followed
+        by the preserved entries for files this run did not scan.
+        """
+        for result in self.results:
+            yield result.as_dict(with_code=False)
+        if self._preserved_inventory is not None:
+            with open(self._preserved_inventory, encoding="utf-8") as spool:
+                for line in spool:
+                    line = line.strip()
+                    if line:
+                        yield json.loads(line)
+
+    def cleanup(self):
+        """Remove any temporary files created for a rolling baseline."""
+        if self._preserved_inventory is not None:
+            try:
+                os.unlink(self._preserved_inventory)
+            except OSError:
+                pass
+            self._preserved_inventory = None
 
     def _index_test_ids(self):
         test_ids = {}

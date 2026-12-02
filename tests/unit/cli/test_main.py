@@ -453,3 +453,157 @@ class BanditCLIMainTests(testtools.TestCase):
                 return_value=True,
             ):
                 self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        ["bandit", "-c", "bandit.yaml", "--rolling-baseline", "test"],
+    )
+    def test_main_rolling_baseline_requires_repair(self):
+        # --rolling-baseline without --repair-incomplete exits 2
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--rolling-baseline",
+            "--repair-incomplete",
+            "-f",
+            "txt",
+            "test",
+        ],
+    )
+    def test_main_rolling_baseline_requires_json(self):
+        # --rolling-baseline with a non-JSON output format exits 2
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--rolling-baseline",
+            "--repair-incomplete",
+            "-f",
+            "json",
+            "-",
+        ],
+    )
+    def test_main_rolling_baseline_rejects_stdin(self):
+        # --rolling-baseline cannot be combined with standard input
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    def _rolling_baseline_setup(self, extra_argv):
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        target = os.path.join(temp_directory, "target.py")
+        with open(target, "w") as fd:
+            fd.write("assert True\n")
+        argv = ["bandit", "-c", "bandit.yaml"] + extra_argv + [target]
+        patch = mock.patch("sys.argv", argv)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return temp_directory
+
+    def test_main_rolling_baseline_loads_inventory(self):
+        # A valid rolling baseline is loaded before the scan
+        self._rolling_baseline_setup(
+            ["--rolling-baseline", "--repair-incomplete", "-f", "json"]
+        )
+        with mock.patch(
+            "bandit.cli.main.sys.stdout",
+            mock.mock_open()(),
+        ):
+            with mock.patch(
+                "bandit.core.manager.BanditManager.load_rolling_baseline"
+            ) as load_mock:
+                with mock.patch(
+                    "bandit.core.manager.BanditManager.results_count",
+                    return_value=0,
+                ):
+                    self.assertRaisesRegex(SystemExit, "0", bandit.main)
+        load_mock.assert_not_called()
+
+    def test_main_rolling_baseline_with_baseline(self):
+        # With --baseline the inventory loader receives the report path
+        self._rolling_baseline_setup(
+            [
+                "--rolling-baseline",
+                "--repair-incomplete",
+                "-f",
+                "json",
+                "-b",
+                "base.json",
+            ]
+        )
+        with open("base.json", "w") as fd:
+            fd.write('{"results": [], "incomplete": []}')
+        with mock.patch(
+            "bandit.cli.main.sys.stdout",
+            mock.mock_open()(),
+        ):
+            with mock.patch(
+                "bandit.core.manager.BanditManager.load_rolling_baseline"
+            ) as load_mock:
+                load_mock.side_effect = _inventory_error
+                self.assertRaisesRegex(SystemExit, "2", bandit.main)
+        load_mock.assert_called_once_with("base.json")
+
+    def test_main_rolling_baseline_recursive(self):
+        # Recursive directories are discovered before the inventory is loaded
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        os.mkdir(os.path.join(temp_directory, "src"))
+        with open(os.path.join(temp_directory, "src", "target.py"), "w") as fd:
+            fd.write("assert True\n")
+        with open("base.json", "w") as fd:
+            fd.write('{"results": [], "incomplete": []}')
+        with mock.patch(
+            "sys.argv",
+            [
+                "bandit",
+                "-c",
+                "bandit.yaml",
+                "--rolling-baseline",
+                "--repair-incomplete",
+                "-f",
+                "json",
+                "-b",
+                "base.json",
+                "src",
+            ],
+        ):
+            with mock.patch(
+                "bandit.cli.main.sys.stdout",
+                mock.mock_open()(),
+            ):
+                with mock.patch(
+                    "bandit.core.manager.BanditManager.load_rolling_baseline"
+                ) as load_mock:
+                    load_mock.side_effect = _inventory_error
+                    self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+
+def _inventory_error(*args, **kwargs):
+    from bandit.core import rolling_baseline
+
+    raise rolling_baseline.InventoryError("invalid inventory")

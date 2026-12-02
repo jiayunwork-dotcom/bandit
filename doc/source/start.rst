@@ -120,6 +120,52 @@ This is useful for ignoring known vulnerabilities that you believe are non-issue
 
     bandit -f json -o PATH_TO_OUTPUT_FILE
 
+Rolling baseline
+----------------
+
+A regular baseline compares every run against the same report, so it only
+works well when each run scans the same files. A *rolling baseline* is
+designed for incremental runs: the JSON report records an inventory of the
+findings for every file the run completed, and a later run can feed that
+report back with ``--baseline`` to update it. Findings for the files that
+were re-scanned are recomputed; inventory entries for files that were not
+scanned are carried over untouched, without reading their source again.
+
+Generate or update a rolling baseline with ``--rolling-baseline``. It
+requires ``--repair-incomplete``, JSON output and file targets (not standard
+input):
+
+.. code-block:: console
+
+    bandit --repair-incomplete --rolling-baseline -f json \
+        -o baseline.json your_project/ -r
+
+Then reuse and update it with ``--baseline``:
+
+.. code-block:: console
+
+    bandit --repair-incomplete --rolling-baseline -f json \
+        -o report.json --baseline baseline.json changed_file.py
+
+The report gains a top-level ``baseline_inventory`` object:
+
+* ``test_ids``: the sorted rule IDs in effect for the scan;
+* ``ignore_nosec``: whether ``--ignore-nosec`` was in effect;
+* ``issues``: one entry per finding, in the same shape as the ``results``
+  entries but without ``code``, ``more_info`` and ``candidates``. A finding
+  seen more than once is kept more than once.
+
+The inventory is not affected by the ``--severity-level`` and
+``--confidence-level`` thresholds — those only filter ``results`` and the
+exit status, so consecutive runs may use different thresholds. Only files
+for which the scan completed are updated: a re-scanned file whose findings
+disappeared loses its old entries. A previous report is rejected before
+scanning starts (exit status 2) if its inventory is missing or malformed,
+if it recorded an incomplete scan, or if its rule IDs or ``ignore_nosec``
+differ from the current run's. If the current scan leaves gaps, the report
+is still written, with the ``incomplete`` field and without
+``baseline_inventory``, and Bandit exits 2.
+
 Version control integration
 ---------------------------
 

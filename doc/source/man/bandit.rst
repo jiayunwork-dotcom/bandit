@@ -10,7 +10,8 @@ bandit [-h] [-r] [-a {file,vuln}] [-n CONTEXT_LINES] [-c CONFIG_FILE]
             [-f {csv,custom,html,json,screen,txt,xml,yaml}]
             [--msg-template MSG_TEMPLATE] [-o [OUTPUT_FILE]] [-v] [-d] [-q]
             [--ignore-nosec] [-x EXCLUDED_PATHS] [-b BASELINE]
-            [--ini INI_PATH] [--exit-zero] [--repair-incomplete] [--version]
+            [--ini INI_PATH] [--exit-zero] [--repair-incomplete]
+            [--rolling-baseline] [--version]
             [targets [targets ...]]
 
 DESCRIPTION
@@ -84,6 +85,16 @@ OPTIONS
                         and file targets (standard input is not supported);
                         the run exits 2 while gaps remain, even with
                         --exit-zero
+  --rolling-baseline    write a top-level "baseline_inventory" object into the
+                        JSON report holding every finding for the files the
+                        scan completed, independent of the severity and
+                        confidence thresholds. When --baseline is also given
+                        the previous report's inventory is loaded first and
+                        updated: findings from re-scanned files are
+                        recomputed and entries for files not scanned are
+                        preserved verbatim. Requires --repair-incomplete,
+                        --format json and file targets; the report omits the
+                        inventory, and the run exits 2, while gaps remain
   --version             show program's version number and exit
 
 CUSTOM FORMATTING
@@ -145,6 +156,13 @@ To re-run rules that crashed mid-scan and write a JSON report that records any
 remaining gaps::
 
     bandit --repair-incomplete -f json your_project/ -r
+
+To keep a rolling baseline, first record one and then reuse it on later runs::
+
+    bandit --repair-incomplete --rolling-baseline -f json -o baseline.json \\
+        your_project/ -r
+    bandit --repair-incomplete --rolling-baseline -f json -o report.json \\
+        --baseline baseline.json changed_file.py
 
 SEE ALSO
 ========

@@ -79,6 +79,15 @@ This formatter outputs the issues in JSON.
     `stage` (`read`, `parse` or `plugin`). Populated by scans run with
     ``--repair-incomplete``; an empty list means no gaps remain.
 
+.. versionchanged:: 1.9.6
+    New top-level field `baseline_inventory` added when
+    ``--rolling-baseline`` is enabled. It holds `test_ids` (the sorted
+    rule IDs in effect for the scan), `ignore_nosec`, and `issues`: the
+    unfiltered findings for every file the scan completed, in the same
+    shape as `results` minus `code`, `more_info` and `candidates`.
+    Findings seen more than once are kept more than once. The field is
+    omitted when scan gaps remain.
+
 """
 # Necessary so we can import the standard library json module while continuing
 # to name this file json.py. (Python 2 only)
@@ -92,6 +101,8 @@ from bandit.core import docs_utils
 from bandit.core import test_properties
 
 LOG = logging.getLogger(__name__)
+
+_ROLLING_INVENTORY_KEY = "baseline_inventory"
 
 
 @test_properties.accepts_baseline
@@ -162,12 +173,60 @@ def report(manager, fileobj, sev_level, conf_level, lines=-1):
     )
     machine_output["generated_at"] = time_string
 
-    result = json.dumps(
-        machine_output, sort_keys=True, indent=2, separators=(",", ": ")
+    rolling_inventory = (
+        getattr(manager, "rolling_baseline", False)
+        and not manager.has_incomplete()
     )
 
     with fileobj:
-        fileobj.write(result)
+        if rolling_inventory:
+            _write_rolling_report(fileobj, machine_output, manager)
+        else:
+            fileobj.write(
+                json.dumps(
+                    machine_output,
+                    sort_keys=True,
+                    indent=2,
+                    separators=(",", ": "),
+                )
+            )
 
     if fileobj.name != sys.stdout.name:
         LOG.info("JSON output written to file: %s", fileobj.name)
+
+
+def _write_rolling_report(fileobj, machine_output, manager):
+    """Write the JSON report while streaming the rolling inventory.
+
+    The inventory can hold entries for files this run did not scan. They
+    are streamed from the manager rather than assembled in memory, and
+    nothing is ever read back from the output file, so a non-seekable
+    stream such as standard output works too.
+    """
+    fileobj.write("{\n")
+    for key in sorted(machine_output):
+        fileobj.write(f"  {json.dumps(key)}: ")
+        value = json.dumps(
+            machine_output[key],
+            sort_keys=True,
+            indent=2,
+            separators=(",", ": "),
+        )
+        fileobj.write(value.replace("\n", "\n  "))
+        fileobj.write(",\n")
+
+    fileobj.write(f'  "{_ROLLING_INVENTORY_KEY}": {{\n')
+    ignore_nosec = json.dumps(bool(manager.ignore_nosec))
+    test_ids = json.dumps(manager.get_baseline_test_ids())
+    fileobj.write(f'    "ignore_nosec": {ignore_nosec},\n')
+    fileobj.write(f'    "test_ids": {test_ids},\n')
+    fileobj.write('    "issues": [')
+    first = True
+    for entry in manager.iter_inventory_issues():
+        fileobj.write("," if not first else "")
+        fileobj.write("\n      ")
+        fileobj.write(
+            json.dumps(entry, sort_keys=True, separators=(",", ": "))
+        )
+        first = False
+    fileobj.write("\n    ]\n  }\n}")
