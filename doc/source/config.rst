@@ -261,6 +261,87 @@ certain that this is acceptable, they can be individually silenced by appending
 In such cases, it is good practice to add a comment explaining *why* a given
 line was excluded from security checks.
 
+Waiver Policies (``--waiver-policy``)
+-------------------------------------
+
+Plain ``# nosec`` comments travel with the code: when a reviewed, accepted
+line is copied to another location, its suppression travels with it even
+though the new occurrence was never reviewed.  The ``--waiver-policy``
+option replaces ad-hoc nosec comments with a centrally reviewed policy that
+tracks how often each waiver identifier is used.
+
+The option requires JSON output and regular file targets::
+
+    bandit --waiver-policy waiver-policy.json -f json src/ -r
+
+The policy file is read once, before the scan starts, and must be a UTF-8
+JSON object.  Its keys are waiver identifiers matching
+``[A-Za-z0-9_-]+`` and its values are registered Bandit rule IDs:
+
+.. code-block:: json
+
+    {
+      "W-SHELL": "B602",
+      "W-CALL": "B603"
+    }
+
+An unreadable file, invalid JSON, a non-object top-level value, a duplicate
+key, an invalid identifier or a value that is not a registered rule ID makes
+Bandit exit with code 2 before scanning.  The option also exits 2 when it is
+combined with any output format other than JSON, with standard input
+(``-`` target), or with ``--ignore-nosec``.
+
+When the policy is active, the only recognised suppression comments are
+Python comments whose text, after removing leading and trailing whitespace,
+is exactly ``# nosec: waiver=ID`` where ``ID`` is a policy key:
+
+.. code-block:: python
+
+    subprocess.Popen("/bin/ls *", shell=True)  # nosec: waiver=W-SHELL
+
+Every other nosec form (blanket ``# nosec``, ``# nosec B602``,
+``# nosec: ...`` with extra text or different spacing, ``#noqa``, ...) is
+treated as an ordinary comment and does not suppress anything.
+
+Each path selected by the normal file discovery flow is counted once.  The
+JSON report gains a top-level ``waiver_status`` object keyed by the policy
+identifiers:
+
+``unused``
+    The identifier appears in no strict waiver comment.
+``active``
+    The identifier appears exactly once.  It exempts the mapped rule only
+    for an alert on the same file and the same ``line_number`` as that
+    comment.  Each exemption increments ``metrics`` ``skipped_tests`` by one;
+    the legacy ``nosec`` counter stays zero.
+``duplicate``
+    The identifier appears two or more times.  None of its occurrences is
+    exempted, so alerts at every occurrence are reported -- including a
+    copied location that produces no alert itself.
+``blocked``
+    At least one selected file could not be read completely or tokenized.
+    All waivers for the run are invalidated and every identifier is reported
+    as ``blocked``; Bandit continues scanning the files it can process, writes
+    the JSON report and exits 2.  ``--exit-zero`` cannot override this.
+
+Severity, confidence and baseline filtering apply to the remaining issues
+exactly as usual, and the exit code is decided from the same post-waiver
+result set.  Source bytes read for a file are used for waiver counting,
+plugin input and the ``code`` snippets in the report, so a file changed on
+disk during the scan does not affect the run.  When ``--repair-incomplete``
+is also used, the repair pass reuses those bytes and the waiver identifiers
+are not counted a second time.
+
+A runnable example ships in the repository: ``examples/nosec_waiver.py``
+with ``examples/nosec_waiver_policy.json``.  Scanning it produces
+``W-UNIQUE`` and ``W-SHELL`` as ``active`` (their alerts are waived),
+``W-DUP`` as ``duplicate`` (both copied alerts are reported) and
+``W-UNUSED`` as ``unused`` (its alert is reported), while the ordinary
+``# nosec`` comments and the near-miss spellings keep their findings::
+
+    bandit --waiver-policy examples/nosec_waiver_policy.json \
+        -f json examples/nosec_waiver.py
+
 Generating a Config
 -------------------
 

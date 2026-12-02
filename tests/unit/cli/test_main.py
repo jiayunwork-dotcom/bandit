@@ -453,3 +453,205 @@ class BanditCLIMainTests(testtools.TestCase):
                 return_value=True,
             ):
                 self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    def _write_waiver_setup(self, policy_content='{"W1": "B603"}'):
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        with open("policy.json", "w") as fd:
+            fd.write(policy_content)
+        with open("target.py", "w") as fd:
+            fd.write("import subprocess\n")
+        return temp_directory
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--waiver-policy",
+            "policy.json",
+            "-f",
+            "txt",
+            "target.py",
+        ],
+    )
+    def test_main_waiver_requires_json_format(self):
+        # --waiver-policy with a non-JSON format exits 2 before scanning
+        self._write_waiver_setup()
+        with mock.patch("bandit.cli.main.LOG.error") as err_mock:
+            self.assertRaisesRegex(SystemExit, "2", bandit.main)
+            self.assertIn(
+                "--waiver-policy can only be used with --format json",
+                str(err_mock.call_args[0][0]),
+            )
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--waiver-policy",
+            "policy.json",
+            "-f",
+            "json",
+            "-",
+        ],
+    )
+    def test_main_waiver_rejects_stdin(self):
+        # --waiver-policy cannot target standard input
+        self._write_waiver_setup()
+        self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--waiver-policy",
+            "policy.json",
+            "-f",
+            "json",
+            "--ignore-nosec",
+            "target.py",
+        ],
+    )
+    def test_main_waiver_rejects_ignore_nosec(self):
+        # the waiver policy and the legacy nosec bypass are mutually exclusive
+        self._write_waiver_setup()
+        self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--waiver-policy",
+            "missing-policy.json",
+            "-f",
+            "json",
+            "target.py",
+        ],
+    )
+    def test_main_waiver_missing_policy_exits_2(self):
+        # an unreadable policy file exits 2 before the scan starts
+        self._write_waiver_setup()
+        self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--waiver-policy",
+            "policy.json",
+            "-f",
+            "json",
+            "target.py",
+        ],
+    )
+    def test_main_waiver_invalid_json_exits_2(self):
+        self._write_waiver_setup(policy_content="{not valid json")
+        self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--waiver-policy",
+            "policy.json",
+            "-f",
+            "json",
+            "target.py",
+        ],
+    )
+    def test_main_waiver_duplicate_keys_exits_2(self):
+        self._write_waiver_setup(policy_content='{"W1": "B603", "W1": "B602"}')
+        self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--waiver-policy",
+            "policy.json",
+            "-f",
+            "json",
+            "target.py",
+        ],
+    )
+    def test_main_waiver_unregistered_rule_exits_2(self):
+        self._write_waiver_setup(policy_content='{"W1": "B9999"}')
+        self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--waiver-policy",
+            "policy.json",
+            "-f",
+            "json",
+            "--exit-zero",
+            "broken.py",
+        ],
+    )
+    def test_main_waiver_blocked_overrides_exit_zero(self):
+        # a tokenization failure on a selected file blocks every waiver and
+        # forces exit 2 even with --exit-zero, after the JSON report is
+        # written
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        with open("policy.json", "w") as fd:
+            fd.write('{"W1": "B603"}')
+        with open("broken.py", "w") as fd:
+            fd.write('# nosec: waiver=W1\nx = """unterminated\n')
+        with mock.patch(
+            "bandit.cli.main.sys.stdout",
+            mock.mock_open()(),
+        ):
+            self.assertRaisesRegex(SystemExit, "2", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--waiver-policy",
+            "policy.json",
+            "-f",
+            "json",
+            "target.py",
+        ],
+    )
+    def test_main_waiver_active_scan_exits_0_when_all_waived(self):
+        # a single active waiver matching the only B404 finding leaves no
+        # reported issues -> exit 0 (the waiver decision drives the code)
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        with open("policy.json", "w") as fd:
+            fd.write('{"W1": "B404"}')
+        with open("target.py", "w") as fd:
+            fd.write("import subprocess  # nosec: waiver=W1\n")
+        with mock.patch(
+            "bandit.cli.main.sys.stdout",
+            mock.mock_open()(),
+        ):
+            self.assertRaisesRegex(SystemExit, "0", bandit.main)

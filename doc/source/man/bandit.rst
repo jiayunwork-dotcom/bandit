@@ -10,7 +10,8 @@ bandit [-h] [-r] [-a {file,vuln}] [-n CONTEXT_LINES] [-c CONFIG_FILE]
             [-f {csv,custom,html,json,screen,txt,xml,yaml}]
             [--msg-template MSG_TEMPLATE] [-o [OUTPUT_FILE]] [-v] [-d] [-q]
             [--ignore-nosec] [-x EXCLUDED_PATHS] [-b BASELINE]
-            [--ini INI_PATH] [--exit-zero] [--repair-incomplete] [--version]
+            [--ini INI_PATH] [--exit-zero] [--repair-incomplete]
+            [--waiver-policy FILE] [--version]
             [targets [targets ...]]
 
 DESCRIPTION
@@ -84,6 +85,27 @@ OPTIONS
                         and file targets (standard input is not supported);
                         the run exits 2 while gaps remain, even with
                         --exit-zero
+  --waiver-policy FILE  read a UTF-8 JSON waiver policy from FILE before
+                        scanning. The object maps waiver identifiers matching
+                        ``[A-Za-z0-9_-]+`` to registered rule IDs (for example
+                        ``{"W1": "B602"}``). When set, only comments whose
+                        stripped text is exactly
+                        ``# nosec: waiver=ID`` are recognised; ordinary
+                        ``# nosec`` comments no longer suppress findings.
+                        An identifier exempts the mapped rule on the same
+                        file and line number only when it occurs exactly
+                        once across all selected paths; zero occurrences are
+                        reported as ``unused``, one as ``active`` and two or
+                        more as ``duplicate`` in the JSON report's top-level
+                        ``waiver_status`` object. A read or tokenization
+                        failure on any selected file marks every identifier
+                        ``blocked``, disables all waivers and makes the run
+                        exit 2 after writing the JSON report, even with
+                        --exit-zero. Requires --format json and file targets;
+                        cannot be combined with standard input or
+                        --ignore-nosec. An unreadable or malformed policy
+                        file (including duplicate keys) exits 2 before the
+                        scan starts
   --version             show program's version number and exit
 
 CUSTOM FORMATTING
@@ -145,6 +167,18 @@ To re-run rules that crashed mid-scan and write a JSON report that records any
 remaining gaps::
 
     bandit --repair-incomplete -f json your_project/ -r
+
+To apply a reviewed waiver policy: the policy file maps stable waiver
+identifiers to rule IDs, and source lines carry the strict marker
+``# nosec: waiver=W1``. An identifier copied to a second location becomes
+``duplicate`` and none of its exemptions are applied::
+
+    cat waiver-policy.json
+    # {"W1": "B602", "W2": "B603"}
+
+    bandit --waiver-policy waiver-policy.json -f json your_project/ -r
+    # inspect the top-level "waiver_status" object for
+    # unused / active / duplicate / blocked identifiers
 
 SEE ALSO
 ========

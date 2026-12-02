@@ -79,6 +79,11 @@ This formatter outputs the issues in JSON.
     `stage` (`read`, `parse` or `plugin`). Populated by scans run with
     ``--repair-incomplete``; an empty list means no gaps remain.
 
+.. versionchanged:: 1.9.6
+    New top-level field `waiver_status` added for scans run with
+    ``--waiver-policy``. It is an object keyed by policy identifier with
+    values `unused`, `active`, `duplicate` or `blocked`.
+
 """
 # Necessary so we can import the standard library json module while continuing
 # to name this file json.py. (Python 2 only)
@@ -115,10 +120,15 @@ def report(manager, fileobj, sev_level, conf_level, lines=-1):
             "test_id": test_id,
             "stage": stage,
         }
-        for fname, test_id, stage in getattr(
-            manager, "incomplete", []
-        )
+        for fname, test_id, stage in getattr(manager, "incomplete", [])
     ]
+
+    # Present only for scans run with --waiver-policy; the mapping is keyed
+    # by policy identifier and each value is unused/active/duplicate, or
+    # blocked when any selected file failed a read or tokenization.
+    waiver_status = getattr(manager, "waiver_status", None)
+    if waiver_status is not None:
+        machine_output["waiver_status"] = waiver_status
 
     results = manager.get_issue_list(
         sev_level=sev_level, conf_level=conf_level

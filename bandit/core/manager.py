@@ -23,6 +23,7 @@ from bandit.core import meta_ast as b_meta_ast
 from bandit.core import metrics
 from bandit.core import node_visitor as b_node_visitor
 from bandit.core import test_set as b_test_set
+from bandit.core import waiver as b_waiver
 
 LOG = logging.getLogger(__name__)
 NOSEC_COMMENT = re.compile(r"#\s*nosec:?\s*(?P<tests>[^#]+)?#?")
@@ -43,6 +44,7 @@ class BanditManager:
         profile=None,
         ignore_nosec=False,
         repair_incomplete=False,
+        waiver_policy=None,
     ):
         """Get logger, config, AST handler, and result store ready
 
@@ -56,6 +58,10 @@ class BanditManager:
         :param ignore_nosec: Whether to ignore #nosec or not
         :param repair_incomplete: Whether to re-run rules that raised an
                                   exception during the initial scan
+        :param waiver_policy: Optional validated
+                              :class:`bandit.core.waiver.WaiverPolicy`
+                              enabling strict ``# nosec: waiver=ID``
+                              exemptions
         :return:
         """
         self.debug = debug
@@ -65,6 +71,7 @@ class BanditManager:
             profile = {}
         self.ignore_nosec = ignore_nosec
         self.repair_incomplete = repair_incomplete
+        self.waiver_policy = waiver_policy
         self.b_conf = config
         self.files_list = []
         self.excluded_files = []
@@ -82,6 +89,16 @@ class BanditManager:
         # Maps a test function name to its reported test id, including the
         # B001 aggregate id used by the builtin blacklist test.
         self._test_ids_by_name = self._index_test_ids()
+        # Waiver run state.  waiver_occurrences maps a policy identifier to
+        # the (filename, line_number) locations of strict waiver comments;
+        # each selected path contributes at most one extraction pass.
+        self.waiver_occurrences = collections.defaultdict(list)
+        # Set when any selected file could not be read fully or tokenized;
+        # every waiver is then invalid for this run.
+        self.waiver_blocked = False
+        # Computed by _apply_waivers after all files have been scanned;
+        # None when the waiver feature is not enabled.
+        self.waiver_status = None
 
     def get_skipped(self):
         ret = []
@@ -307,12 +324,24 @@ class BanditManager:
     def run_tests(self):
         """Runs through all files in the scope
 
+        The selected files are scanned once with the standard pipeline or,
+        when ``repair_incomplete`` is set, with the repair pipeline.  When
+        a waiver policy is active the global occurrence counts are only
+        known after every path has been read, so the waiver decision and
+        the metrics/result reconciliation run as a final step.
+
         :return: -
         """
         if self.repair_incomplete:
             self._run_tests_with_repair()
-            return
+        else:
+            self._run_tests_standard()
 
+        if self.waiver_policy is not None:
+            self._apply_waivers()
+
+    def _run_tests_standard(self):
+        """Scan every selected file with the original single-pass pipeline."""
         # if we have problems with a file, we'll remove it from the files_list
         # and add it to the skipped list instead
         new_files_list = list(self.files_list)
@@ -335,18 +364,165 @@ class BanditManager:
                         "<stdin>" if x == "-" else x for x in new_files_list
                     ]
                     self._parse_file("<stdin>", fdata, new_files_list)
+                elif self.waiver_policy is not None:
+                    # Read the bytes once and hand the same snapshot buffer
+                    # to the parser, plugins and issue code snippets, so a
+                    # file changed on disk mid-scan cannot alter any of
+                    # them.  Only this one file's buffer is live at a time.
+                    with open(fname, "rb") as fdata:
+                        source = io.BytesIO(fdata.read())
+                    self._parse_file(fname, source, new_files_list)
                 else:
                     with open(fname, "rb") as fdata:
                         self._parse_file(fname, fdata, new_files_list)
             except OSError as e:
                 self.skipped.append((fname, e.strerror))
                 new_files_list.remove(fname)
+                if self.waiver_policy is not None:
+                    self.waiver_blocked = True
 
         # reflect any files which may have been skipped
         self.files_list = new_files_list
 
         # do final aggregation of metrics
         self.metrics.aggregate()
+
+    def _collect_comment_tokens(self, fdata):
+        """Tokenize one source buffer and classify its comments.
+
+        In waiver mode the strict ``# nosec: waiver=ID`` markers are
+        collected and legacy ``# nosec`` comments are ignored entirely;
+        otherwise the legacy nosec line map is built as before.
+
+        Tokenizer ``TokenError`` exceptions are recorded and swallowed so
+        the caller can still attempt the AST parse, matching the historical
+        nosec extraction behaviour.  Encoding/decoding failures
+        (``SyntaxError``/``UnicodeError`` raised while tokenizing) are also
+        tokenization failures for waiver blocking, but they are re-raised
+        so the caller's existing file-level error handling and skip reasons
+        stay unchanged.
+
+        :return: ``(nosec_lines, waiver_markers, tokenize_failed)`` where
+                 waiver_markers is a list of ``(line_number, key)`` and
+                 tokenize_failed records a tokenizer failure that was
+                 recovered from
+        """
+        nosec_lines = {}
+        waiver_markers = []
+        tokenize_failed = False
+        try:
+            fdata.seek(0)
+            tokens = tokenize.tokenize(fdata.readline)
+
+            for toktype, tokval, (lineno, _), _, _ in tokens:
+                if toktype != tokenize.COMMENT:
+                    continue
+                if self.waiver_policy is not None:
+                    key = b_waiver.parse_waiver_comment(tokval)
+                    if key is not None:
+                        waiver_markers.append((lineno, key))
+                elif not self.ignore_nosec:
+                    nosec_lines[lineno] = _parse_nosec_comment(tokval)
+        except tokenize.TokenError:
+            tokenize_failed = True
+        except (SyntaxError, UnicodeError):
+            # A bad encoding cookie or undecodable source bytes make the
+            # file impossible to tokenize.  Record the waiver block before
+            # letting the exception follow the original file-error path.
+            if self.waiver_policy is not None:
+                self.waiver_blocked = True
+            raise
+
+        return nosec_lines, waiver_markers, tokenize_failed
+
+    def _record_waiver_markers(self, fname, markers):
+        """Record strict waiver markers found on one selected path."""
+        for lineno, key in markers:
+            self.waiver_occurrences[key].append((fname, lineno))
+
+    def _apply_waivers(self):
+        """Resolve global waiver counts and reconcile results and metrics.
+
+        This runs once after all selected paths have been scanned.  When any
+        file failed a read or tokenization every policy identifier is
+        ``blocked`` and no waiver is applied.  Otherwise an identifier with
+        exactly one occurrence exempts the mapped rule on that exact
+        ``(file, line_number)``; duplicated identifiers never exempt
+        anything.  Every issue removed here adds one ``skipped_tests``
+        metric, while the legacy ``nosec`` counter stays zero.
+        """
+        policy = self.waiver_policy
+        self.waiver_status = policy.statuses(
+            self.waiver_occurrences, blocked=self.waiver_blocked
+        )
+
+        if self.waiver_blocked:
+            LOG.warning(
+                "Waiver policy scan blocked: at least one selected file "
+                "could not be read or tokenized; all waivers are disabled"
+            )
+            return
+
+        exemptions = policy.active_exemptions(
+            self.waiver_occurrences, blocked=False
+        )
+
+        kept_results = []
+        waived_by_file = collections.Counter()
+        for result in self.results:
+            location = (result.fname, result.lineno, result.test_id)
+            if location in exemptions:
+                waived_by_file[result.fname] += 1
+            else:
+                kept_results.append(result)
+
+        if not waived_by_file:
+            return
+
+        self.results = kept_results
+        self._reconcile_waiver_metrics(waived_by_file)
+
+        for fname, count in waived_by_file.items():
+            LOG.debug(
+                "waiver policy suppressed %d issue(s) on %s", count, fname
+            )
+
+    def _reconcile_waiver_metrics(self, waived_by_file):
+        """Rebuild per-file and total issue metrics after waiver filtering.
+
+        The scan-time metric counts include every plugin finding because the
+        global waiver decision is only known after the full file set has
+        been read.  Severity/confidence counts are therefore recomputed from
+        the retained result set and each waiver removal contributes one
+        ``skipped_tests`` entry for its file.  The ``nosec`` counter is not
+        touched: waiver comments are not legacy nosec comments.
+        """
+        for fname, count in waived_by_file.items():
+            file_metrics = self.metrics.data.get(fname)
+            if file_metrics is not None:
+                file_metrics["skipped_tests"] = (
+                    file_metrics.get("skipped_tests", 0) + count
+                )
+
+        for fname, file_metrics in self.metrics.data.items():
+            if fname == "_totals":
+                continue
+            for criteria, _ in b_constants.CRITERIA:
+                for rank in b_constants.RANKING:
+                    file_metrics[f"{criteria}.{rank}"] = 0
+
+        for result in self.results:
+            file_metrics = self.metrics.data.get(result.fname)
+            if file_metrics is None:
+                continue
+            file_metrics[f"SEVERITY.{result.severity}"] += 1
+            file_metrics[f"CONFIDENCE.{result.confidence}"] += 1
+
+        totals = collections.Counter()
+        for fname, file_metrics in self.metrics.data.items():
+            if fname != "_totals":
+                totals.update(file_metrics)
+        self.metrics.data["_totals"] = dict(totals)
 
     def _run_tests_with_repair(self):
         """Scan every file once, then repair rules that failed per file.
@@ -377,6 +553,8 @@ class BanditManager:
                 self.skipped.append((fname, e.strerror))
                 self._record_incomplete(fname, None, "read")
                 new_files_list.remove(fname)
+                if self.waiver_policy is not None:
+                    self.waiver_blocked = True
                 continue
 
             source.seek(0)
@@ -424,15 +602,16 @@ class BanditManager:
         lines = data.splitlines()
         self.metrics.begin(fname)
         self.metrics.count_locs(lines)
-        try:
-            source.seek(0)
-            tokens = tokenize.tokenize(source.readline)
-            if not self.ignore_nosec:
-                for toktype, tokval, (lineno, _), _, _ in tokens:
-                    if toktype == tokenize.COMMENT:
-                        nosec_lines[lineno] = _parse_nosec_comment(tokval)
-        except tokenize.TokenError:
-            pass
+        # Waiver markers are counted exactly once, from this initial read;
+        # the later repair pass reuses the parsed nosec_lines and never
+        # re-counts identifiers.
+        nosec_lines, waiver_markers, tokenize_failed = (
+            self._collect_comment_tokens(source)
+        )
+        if self.waiver_policy is not None:
+            self._record_waiver_markers(fname, waiver_markers)
+            if tokenize_failed:
+                self.waiver_blocked = True
 
         try:
             ast.parse(data)
@@ -487,9 +666,7 @@ class BanditManager:
         ]
         return retained, failed_names, nosec_lines, False
 
-    def _repair_file(
-        self, fname, source, nosec_lines, failed_names, retained
-    ):
+    def _repair_file(self, fname, source, nosec_lines, failed_names, retained):
         """Re-run only the rules that failed during the initial scan.
 
         At most one repair pass is performed per file. Issues from a rule
@@ -550,18 +727,13 @@ class BanditManager:
             self.metrics.count_locs(lines)
             # nosec_lines is a dict of line number -> set of tests to ignore
             #                                         for the line
-            nosec_lines = dict()
-            try:
-                fdata.seek(0)
-                tokens = tokenize.tokenize(fdata.readline)
-
-                if not self.ignore_nosec:
-                    for toktype, tokval, (lineno, _), _, _ in tokens:
-                        if toktype == tokenize.COMMENT:
-                            nosec_lines[lineno] = _parse_nosec_comment(tokval)
-
-            except tokenize.TokenError:
-                pass
+            nosec_lines, waiver_markers, tokenize_failed = (
+                self._collect_comment_tokens(fdata)
+            )
+            if self.waiver_policy is not None:
+                self._record_waiver_markers(fname, waiver_markers)
+                if tokenize_failed:
+                    self.waiver_blocked = True
             score = self._execute_ast_visitor(fname, fdata, data, nosec_lines)
             self.scores.append(score)
             self.metrics.count_issues([score])

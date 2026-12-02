@@ -15,6 +15,7 @@ from bandit.core import config as b_config
 from bandit.core import constants
 from bandit.core import manager as b_manager
 from bandit.core import utils
+from bandit.core import waiver as b_waiver
 
 BASE_CONFIG = "bandit.yaml"
 LOG = logging.getLogger()
@@ -381,6 +382,23 @@ def main():
         "report's 'incomplete' field (requires JSON output and file "
         "targets)",
     )
+    parser.add_argument(
+        "--waiver-policy",
+        dest="waiver_policy",
+        action="store",
+        default=None,
+        metavar="FILE",
+        help="read a UTF-8 JSON waiver policy from FILE before scanning. "
+        "The object maps waiver IDs matching [A-Za-z0-9_-]+ to registered "
+        "rule IDs. When enabled, only comments whose stripped text is "
+        "exactly '# nosec: waiver=ID' are recognised; an ID exempts the "
+        "mapped rule on the same file and line only when it occurs exactly "
+        "once across all selected paths. Adds a 'waiver_status' object to "
+        "the JSON report. Requires --format json and file targets; cannot "
+        "be combined with standard input or --ignore-nosec. A read or "
+        "tokenization failure on any selected file blocks every waiver and "
+        "the run exits 2 after writing the JSON report.",
+    )
     python_ver = sys.version.replace("\n", "")
     parser.add_argument(
         "--version",
@@ -623,6 +641,31 @@ def main():
             "path of a baseline report",
         )
 
+    # --waiver-policy is only defined for JSON reports over regular files
+    # and must not be combined with the legacy nosec bypass.  The policy
+    # file itself is read and validated exactly once, before discovery or
+    # scanning; any problem exits 2 without producing a report.
+    waiver_policy = None
+    if args.waiver_policy is not None:
+        if args.output_format != "json":
+            LOG.error("--waiver-policy can only be used with --format json")
+            sys.exit(2)
+        if "-" in args.targets:
+            LOG.error(
+                "--waiver-policy cannot be used with standard input targets"
+            )
+            sys.exit(2)
+        if args.ignore_nosec:
+            LOG.error("--waiver-policy cannot be combined with --ignore-nosec")
+            sys.exit(2)
+        try:
+            waiver_policy = b_waiver.load_waiver_policy(
+                args.waiver_policy, extension_mgr
+            )
+        except b_waiver.WaiverPolicyError as e:
+            LOG.error("%s", e)
+            sys.exit(2)
+
     try:
         b_conf = b_config.BanditConfig(config_file=args.config_file)
     except utils.ConfigError as e:
@@ -662,6 +705,7 @@ def main():
         quiet=args.quiet,
         ignore_nosec=args.ignore_nosec,
         repair_incomplete=args.repair_incomplete,
+        waiver_policy=waiver_policy,
     )
 
     if args.baseline is not None:
@@ -727,9 +771,10 @@ def main():
         args.msg_template,
     )
 
-    if b_mgr.has_incomplete():
-        # gaps remain even after the repair pass; --exit-zero cannot
-        # suppress this failure
+    if b_mgr.has_incomplete() or b_mgr.waiver_blocked:
+        # gaps remain even after the repair pass, or a waiver scan hit a
+        # read/tokenization failure and invalidated every waiver;
+        # --exit-zero cannot suppress this failure
         sys.exit(2)
     elif (
         b_mgr.results_count(sev_filter=sev_level, conf_filter=conf_level) > 0
